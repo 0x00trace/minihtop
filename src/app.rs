@@ -57,12 +57,11 @@ impl App {
         let mem = sys::read_meminfo();
         let mut table = ProcessTable::new();
         let processes = table.scan(mem.total_kb);
-        let n_cores = count_cores();
         Self {
             table,
             processes,
             filtered: Vec::new(),
-            cpu_hist: CpuHistory::new(n_cores),
+            cpu_hist: CpuHistory::new(),
             prev_cpu: None,
             prev_cores: None,
             mem,
@@ -105,8 +104,7 @@ impl App {
                             .unwrap_or(0.0)
                     })
                     .collect();
-                self.cpu_hist
-                    .push(self.agg_pct, &self.core_pcts, HISTORY_CAP);
+                self.cpu_hist.push(self.agg_pct, HISTORY_CAP);
             }
             self.prev_cpu = Some(agg);
             self.prev_cores = Some(cores);
@@ -134,6 +132,7 @@ impl App {
         let pid = self.selected_pid.or_else(|| {
             self.state.selected().and_then(|i| self.filtered.get(i)).map(|p| p.pid)
         });
+        #[allow(clippy::collapsible_if)]
         if let Some(pid) = pid {
             if let Some(idx) = self.filtered.iter().position(|p| p.pid == pid) {
                 self.state.select(Some(idx));
@@ -289,28 +288,21 @@ impl App {
                 self.selected_pid = self.filtered.get(clicked).map(|p| p.pid);
             }
             MouseEventKind::ScrollDown => {
-                self.state.scroll_down_by(1);
-                self.clamp_selection();
+                // Page the view by moving the selection a full page down; the
+                // render then auto-scrolls to keep the selected row visible.
+                self.page_down();
             }
             MouseEventKind::ScrollUp => {
-                self.state.scroll_up_by(1);
-                self.clamp_selection();
+                // scroll_up_by alone would move the selection up while the
+                // offset stays pinned, leaving the highlight off-screen when
+                // scrolling up from the bottom. page_up moves the selection a
+                // full page up, so the render keeps it visible and the view
+                // actually scrolls.
+                self.page_up();
             }
             _ => {}
         }
         let _ = column;
-    }
-
-    /// After a scroll, make sure the selection is within bounds.
-    fn clamp_selection(&mut self) {
-        let n = self.filtered.len();
-        if n == 0 {
-            self.state.select(None);
-            return;
-        }
-        let sel = self.state.selected().unwrap_or(0).min(n - 1);
-        self.state.select(Some(sel));
-        self.selected_pid = self.filtered.get(sel).map(|p| p.pid);
     }
 
     fn draw(&mut self, f: &mut Frame) {
@@ -330,6 +322,9 @@ impl App {
         );
 
         self.table_area = chunks[1];
+        // The table block is 1 border row on top + 1 header row, so the
+        // visible data rows are height - 2; keep 1 more row of slack for the
+        // bottom border.
         self.visible_rows = chunks[1].height.saturating_sub(3).max(1);
 
         let table = ui::process_table(&self.filtered, self.sort_by, self.reverse, &self.filter);
@@ -404,12 +399,6 @@ fn centered_rect(w: u16, h: u16, r: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-fn count_cores() -> usize {
-    sys::read_cpu_times()
-        .map(|(_, cores)| cores.len())
-        .unwrap_or(1)
-        .max(1)
-}
 
 /// Run the event loop until the user quits.
 pub fn run(term: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {

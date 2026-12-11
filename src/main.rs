@@ -27,8 +27,20 @@ use ratatui::backend::CrosstermBackend;
 use std::io::{Stdout, stdout};
 
 fn main() -> Result<()> {
+    // A panic inside the event loop would otherwise leave the terminal in
+    // raw mode on the alternate screen with mouse capture on and the cursor
+    // hidden. Restore the terminal before unwinding so the user gets their
+    // shell back.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut out = stdout();
+        let _ = execute!(out, LeaveAlternateScreen, DisableMouseCapture);
+        default_hook(info);
+    }));
     let mut term = setup_terminal()?;
     let result = app::run(&mut term);
+    std::panic::set_hook(Box::new(|_| {}));
     teardown_terminal(&mut term)?;
     result
 }

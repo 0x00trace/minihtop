@@ -52,29 +52,22 @@ fn panel_border(title: impl Into<Line<'static>>) -> Block<'static> {
 
 // ---------------------------------------------------------------- meters
 
-/// Rolling CPU% history (aggregate + per core), one entry per sample.
+/// Rolling CPU% history (aggregate), one entry per sample.
 pub struct CpuHistory {
-    pub per_core: Vec<Vec<u64>>,
     pub aggregate: Vec<u64>,
 }
 
 impl CpuHistory {
-    pub fn new(n_cores: usize) -> Self {
+    pub fn new() -> Self {
         Self {
-            per_core: vec![Vec::new(); n_cores],
             aggregate: Vec::new(),
         }
     }
 
     /// Push one sample; keeps the most recent `cap` entries. Percentages are
     /// rounded, not truncated, so 49.7% does not read as 49%.
-    pub fn push(&mut self, agg_pct: f64, core_pcts: &[f64], cap: usize) {
+    pub fn push(&mut self, agg_pct: f64, cap: usize) {
         push_capped(&mut self.aggregate, agg_pct.round().max(0.0) as u64, cap);
-        for (i, v) in core_pcts.iter().enumerate() {
-            if let Some(row) = self.per_core.get_mut(i) {
-                push_capped(row, v.round().max(0.0) as u64, cap);
-            }
-        }
     }
 }
 

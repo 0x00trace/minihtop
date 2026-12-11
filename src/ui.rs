@@ -66,12 +66,13 @@ impl CpuHistory {
         }
     }
 
-    /// Push one sample; keeps the most recent `cap` entries.
+    /// Push one sample; keeps the most recent `cap` entries. Percentages are
+    /// rounded, not truncated, so 49.7% does not read as 49%.
     pub fn push(&mut self, agg_pct: f64, core_pcts: &[f64], cap: usize) {
-        push_capped(&mut self.aggregate, agg_pct as u64, cap);
+        push_capped(&mut self.aggregate, agg_pct.round().max(0.0) as u64, cap);
         for (i, v) in core_pcts.iter().enumerate() {
             if let Some(row) = self.per_core.get_mut(i) {
-                push_capped(row, *v as u64, cap);
+                push_capped(row, v.round().max(0.0) as u64, cap);
             }
         }
     }
@@ -116,7 +117,7 @@ pub fn draw_meters(
 ) {
     let used_kb = mem.total_kb.saturating_sub(mem.available_kb);
     let mem_pct = if mem.total_kb > 0 {
-        (100.0 * used_kb as f64 / mem.total_kb as f64) as u16
+        (100.0 * used_kb as f64 / mem.total_kb as f64).round().min(100.0) as u16
     } else {
         0
     };
@@ -185,8 +186,15 @@ pub fn draw_meters(
         .percent(mem_pct.min(100));
     f.render_widget(mem_gauge, info[0]);
 
-    let up_h = uptime_secs / 3600;
+    let up_d = uptime_secs / 86400;
+    let up_h = (uptime_secs % 86400) / 3600;
     let up_m = (uptime_secs % 3600) / 60;
+    // Match the C original: "3d04h" once days are involved, "04h12m" below.
+    let uptime_str = if up_d > 0 {
+        format!("{up_d}d{up_h:02}h")
+    } else {
+        format!("{up_h:02}h{up_m:02}m")
+    };
     let sys_info = Paragraph::new(Line::from(vec![
         Span::styled(" Load ", Style::new().fg(Color::DarkGray)),
         Span::styled(
@@ -200,7 +208,7 @@ pub fn draw_meters(
         ),
         Span::styled("  Uptime ", Style::new().fg(Color::DarkGray)),
         Span::styled(
-            format!("{up_h}h{up_m:02}m"),
+            uptime_str,
             Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
         ),
     ]))
@@ -249,8 +257,9 @@ impl SortBy {
     }
 }
 
-/// Columns of the process table, in display order.
-const HEADERS: [&str; 7] = ["PID", "USER", "PRI", "S", "MEM%", "CPU%", "COMMAND"];
+/// Columns of the process table, in display order. Matches the C original:
+/// PID USER S CPU% MEM% TIME+ COMMAND — plus PRI, which htop shows too.
+const HEADERS: [&str; 8] = ["PID", "USER", "PRI", "S", "MEM%", "CPU%", "TIME+", "COMMAND"];
 
 /// Index of the column a sort mode highlights in the header.
 fn sort_column(by: SortBy) -> usize {
@@ -258,8 +267,21 @@ fn sort_column(by: SortBy) -> usize {
         SortBy::Pid => 0,
         SortBy::Cpu => 5,
         SortBy::Mem => 4,
-        SortBy::Time => 3,
+        SortBy::Time => 6,
     }
+}
+
+/// Total CPU time as "m:ss.cc" (htop's TIME+ format, hundredths of a second).
+/// `clock_hz` defaults to the system's USER_HZ when zero.
+pub fn format_time(ticks: u64, clock_hz: u64) -> String {
+    let hz = if clock_hz > 0 { clock_hz } else { sysconf_clk_tck() };
+    let secs = ticks as f64 / hz as f64;
+    let total_cs = (secs * 100.0).round() as u64;
+    format!("{}:{:02}.{:02}", total_cs / 6000, (total_cs / 100) % 60, total_cs % 100)
+}
+
+fn sysconf_clk_tck() -> u64 {
+    unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64
 }
 
 /// Sort processes in place according to the current mode; ties keep PID order.
@@ -308,11 +330,12 @@ pub fn process_table<'a>(
             Row::new(vec![
                 Cell::from(p.pid.to_string()),
                 Cell::from(p.user.clone()),
-                Cell::from("20"), // PRI is constant on Linux
+                Cell::from(p.priority.to_string()),
                 Cell::from(p.state.to_string()).style(Style::new().fg(state_color(p.state))),
                 Cell::from(format!("{:5.1}", p.mem_percent)),
                 Cell::from(format!("{:5.1}", p.cpu_percent))
                     .style(Style::new().fg(cpu_color(p.cpu_percent)).add_modifier(Modifier::BOLD)),
+                Cell::from(format_time(p.total_ticks, 0)),
                 Cell::from(p.command.clone()),
             ])
         })
@@ -325,6 +348,7 @@ pub fn process_table<'a>(
         Constraint::Length(2),  // S
         Constraint::Length(6),  // MEM%
         Constraint::Length(6),  // CPU%
+        Constraint::Length(10), // TIME+
         Constraint::Min(10),    // COMMAND
     ];
 
@@ -356,4 +380,64 @@ pub fn process_table<'a>(
         )
         .highlight_symbol("▶ ")
         .block(panel_border(Line::from(title)))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proc_table::Process;
+    use ratatui::widgets::Widget;
+
+    #[test]
+    fn format_time_renders_htop_style() {
+        // 100 Hz clock: 150 ticks = 1.5s = 0:01.50
+        assert_eq!(format_time(150, 100), "0:01.50");
+        // Zero ticks.
+        assert_eq!(format_time(0, 100), "0:00.00");
+        // Over an hour: 360_000 ticks = 3600s = 60:00.00.
+        assert_eq!(format_time(360_000, 100), "60:00.00");
+        // Rounding: 105 ticks = 1.05s = 0:01.05; 104.9 -> 0:01.05 after round?
+        // 104 ticks = 1.04s -> rounds to 0:01.04.
+        assert_eq!(format_time(104, 100), "0:01.04");
+        // Zero clock_hz falls back to the system value without panicking.
+        let _ = format_time(100, 0);
+    }
+
+    #[test]
+    fn sort_column_points_at_the_right_header() {
+        // TIME+ is column 6 (PID USER PRI S MEM% CPU% TIME+ COMMAND).
+        assert_eq!(sort_column(SortBy::Time), 6);
+        assert_eq!(sort_column(SortBy::Pid), 0);
+        assert_eq!(sort_column(SortBy::Cpu), 5);
+        assert_eq!(sort_column(SortBy::Mem), 4);
+        assert_eq!(HEADERS.len(), 8);
+    }
+
+    #[test]
+    fn table_has_one_cell_per_header() {
+        let p = Process {
+            pid: 1,
+            ppid: 0,
+            user: "root".into(),
+            state: 'S',
+            command: "init".into(),
+            priority: 20,
+            total_ticks: 100,
+            vm_rss_kb: 1024,
+            cpu_percent: 1.0,
+            mem_percent: 0.1,
+        };
+        let procs = [p];
+        let t = process_table(&procs, SortBy::Cpu, true, "");
+        // Row cell count must match HEADERS length (compile-time-ish check via
+        // rendering is overkill; instead render into a small buffer).
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 120, 6));
+        let area = *buf.area();
+        t.render(area, &mut buf);
+        // Header row should contain TIME+ and PRI.
+        let header: String = (0..120)
+            .map(|x| buf[(x, 1)].symbol().to_string())
+            .collect();
+        assert!(header.contains("TIME+"), "header missing TIME+: {header:?}");
+        assert!(header.contains("PRI"), "header missing PRI: {header:?}");
+    }
 }

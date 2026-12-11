@@ -127,13 +127,13 @@ impl App {
     }
 
     /// Keep the selection on the same PID across scans and re-sorts.
+    /// `selected_pid` is the source of truth: the table state's index can be
+    /// stale between a re-sort and the next sync, so reading it first would
+    /// select the wrong process.
     fn sync_selection(&mut self) {
-        let pid = self
-            .state
-            .selected()
-            .and_then(|i| self.filtered.get(i))
-            .map(|p| p.pid)
-            .or(self.selected_pid);
+        let pid = self.selected_pid.or_else(|| {
+            self.state.selected().and_then(|i| self.filtered.get(i)).map(|p| p.pid)
+        });
         if let Some(pid) = pid {
             if let Some(idx) = self.filtered.iter().position(|p| p.pid == pid) {
                 self.state.select(Some(idx));
@@ -277,7 +277,9 @@ impl App {
         if row < data_top {
             return;
         }
-        let clicked = (row - data_top) as usize;
+        // The table scrolls: the clicked row is offset rows below the top of
+        // the visible data area, not (row - data_top) absolute.
+        let clicked = (self.state.offset() as u16 + (row - data_top)) as usize;
         if clicked >= self.filtered.len() {
             return;
         }
@@ -385,6 +387,12 @@ impl App {
         );
         let h = help.len() as u16 + 2;
         let w = 78.min(area.width.saturating_sub(4));
+        // On terminals too small for the popup, skip it rather than render a
+        // clipped box (Block itself guards empty areas, but a 1-row "popup"
+        // is noise).
+        if area.height < h || area.width < 20 {
+            return;
+        }
         let popup_area = centered_rect(w, h, area);
         f.render_widget(popup, popup_area);
     }
